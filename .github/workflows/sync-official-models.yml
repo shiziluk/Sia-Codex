@@ -1,12 +1,25 @@
 name: Check official model metadata
 
+# 每周一同步官方模型元数据。增量（新模型）属常规小更新：
+# 由本工作流自动补入并提交，不再用红叉/邮件打扰人工。
+# 只有脚本本身出错（网络、结构异常、checkout/push 失败）才会跑红。
+
 on:
   workflow_dispatch:
+    inputs:
+      check_only:
+        description: "只报告差异，不写入不提交（人工排查用）"
+        type: boolean
+        default: false
   schedule:
     - cron: "23 9 * * 1"
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: sync-official-models
+  cancel-in-progress: false
 
 jobs:
   check:
@@ -21,4 +34,40 @@ jobs:
           python-version: "3.x"
 
       - name: Check official model metadata
-        run: python scripts/sync_official_models.py --check
+        id: sync
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.check_only }}" = "true" ]; then
+            python scripts/sync_official_models.py --check
+            exit 0
+          fi
+
+          output="$(python scripts/sync_official_models.py)"
+          printf '%s\n' "$output"
+
+          if git diff --quiet -- assets/codex-models.json; then
+            echo "drifted=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::官方模型元数据无增量，静态资产已是最新。"
+            exit 0
+          fi
+
+          echo "drifted=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "slugs<<EOF"
+            printf '%s\n' "$output" | sed -n 's/^补入 \([^ ]*\).*/\1/p' | paste -sd, -
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Commit and push drift
+        if: steps.sync.outputs.drifted == 'true'
+        env:
+          SLUGS: ${{ steps.sync.outputs.slugs }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets/codex-models.json
+          git commit -m "chore(models): sync official metadata for ${SLUGS}" \
+            -m "Automated weekly sync from sync-official-models workflow."
+          git push
+          echo "::notice::已自动同步 ${SLUGS} 并推送。"
